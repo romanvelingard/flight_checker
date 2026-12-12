@@ -45,14 +45,16 @@ jobs:
           cp deals_report.html dist/index.html
           cp deals_report.html dist/deals_report.html
           cp deals.csv dist/deals.csv
+          cp offers.json dist/offers.json
 
-      - name: Upload Build Artifacts (HTML & CSV)
+      - name: Upload Build Artifacts (HTML, CSV & Search Index)
         uses: actions/upload-artifact@v4
         with:
           name: flight-deals-report
           path: |
             dist/deals_report.html
             dist/deals.csv
+            dist/offers.json
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

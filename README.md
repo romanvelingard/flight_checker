@@ -5,7 +5,7 @@ A Python scanner for finding weekend flight deals from TLV (or any origin) using
 ## Features
 - **Configurable Search**: Origin, trip horizon, weekend days, flex days, min/max stay duration, max stops, budget segments, destination/country exclusions, and favorite destination highlights.
 - **Smart Booking Links**: Pre-filled direct booking links where supported (Wizz Air, Ryanair), Google Flights, Skyscanner, Aviasales, and airline sites.
-- **Interactive Reports**: Responsive dark/light HTML report (`deals_report.html`) with live search, month/price/direct/favorites/new-drop filters, client-side sorting, airline names, flight durations, and CSV export (`deals.csv`).
+- **Interactive Reports & On-Demand Custom Search**: Responsive dark/light HTML report (`deals_report.html`) showing the curated Daily Highlights plus a **Custom Search** tab powered by `offers.json` (search by city/country, strict departure & return dates, stay length, departure weekdays, stops, airline, and max price with instant results and CSV export).
 - **Price-Drop & New Deal Tracking**: Tracks previous run prices in `.price_history.json` (cached across runs in GitHub Actions) to highlight `NEW` deals and price drops (`↓ $...`).
 
 ## Local Setup & Usage

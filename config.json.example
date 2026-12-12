@@ -6,6 +6,8 @@
   "airlines_url": "https://api.travelpayouts.com/data/en/airlines.json",
   "origin": "TLV",
   "horizon_days": 60,
+  "search_horizon_days": 90,
+  "search_max_nights": 30,
   "currency": "usd",
   "weekend_start_weekday": 4,
   "weekend_end_weekday": 5,
