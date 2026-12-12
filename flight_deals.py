@@ -28,6 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 OUT_DIR = Path(__file__).resolve().parent
@@ -84,6 +85,15 @@ DEFAULT_CONFIG = {
     "track_price_history": True,   # badge NEW deals and price drops vs previous run
 
     "pages_per_query": 3,        # 1000 results per page
+
+    # Per-destination deep scan: queries Travelpayouts with explicit destination=CODE
+    # so each destination returns all cached date combinations (not just 1-3 from "anywhere")
+    "deep_scan_enabled": True,
+    "deep_scan_max_destinations": 35,
+    "deep_scan_max_price": 300,      # auto-select cheapest destinations up to this price (None = any)
+    "deep_scan_destinations": [],    # extra IATA codes or city names to always deep-scan
+    "deep_scan_workers": 4,          # parallel requests (kept well under 600 req/min limit)
+    "deep_scan_delay_sec": 0.15,     # polite pause per request inside each worker
 }
 
 # Built-in fallback names for common carriers (overridden/extended by Travelpayouts airlines.json)
@@ -395,10 +405,8 @@ def months_between(a, b):
     return out
 
 
-# ----------------------------------------------------------------------------
-# Fetch
-# ----------------------------------------------------------------------------
-def fetch_offers(cfg, token, today, fetch=http_json):
+def month_pairs_for_horizon(cfg, today):
+    """Return valid (departure_month, return_month) pairs within Travelpayouts' 30-day API window."""
     scan_horizon = max(cfg["horizon_days"], cfg.get("search_horizon_days", cfg["horizon_days"]))
     end = today + dt.timedelta(days=scan_horizon)
     dep_months = months_between(today, end)
@@ -408,41 +416,185 @@ def fetch_offers(cfg, token, today, fetch=http_json):
         cfg.get("search_max_nights", 30),
     )
     ret_months = months_between(today, end + dt.timedelta(days=cfg["flex_days"] + max_stay))
-    offers = []
-    api_url = cfg.get("api_url", DEFAULT_CONFIG["api_url"])
+    pairs = []
     for dm in dep_months:
+        dm_y, dm_m = map(int, dm.split("-"))
         for rm in ret_months:
             if rm < dm:
                 continue
-            # Travelpayouts API limits diff between departure_at and return_at to max 30 days
-            dm_y, dm_m = map(int, dm.split("-"))
             rm_y, rm_m = map(int, rm.split("-"))
+            # Travelpayouts API limits diff between departure_at and return_at to max 30 days
             if (rm_y * 12 + rm_m) - (dm_y * 12 + dm_m) > 1:
                 continue
-            for page in range(1, cfg["pages_per_query"] + 1):
-                q = {
-                    "origin": cfg["origin"],
-                    "departure_at": dm,
-                    "return_at": rm,
-                    "one_way": "false",
-                    "direct": "true" if cfg["direct_only"] else "false",
-                    "currency": cfg["currency"],
-                    "sorting": "price",
-                    "limit": 1000,
-                    "page": page,
-                }
-                url = api_url + "?" + urllib.parse.urlencode(q)
-                resp = fetch(url, token)
-                if not resp or not resp.get("success", True):
-                    print("warning: query %s/%s failed: %s" % (dm, rm, resp and resp.get("error")))
-                    break
-                data = resp.get("data") or []
-                offers.extend(data)
-                print("  %s -> %s page %d: %d offers" % (dm, rm, page, len(data)))
-                if len(data) < 1000:
-                    break
-                time.sleep(0.3)
+            pairs.append((dm, rm))
+    return pairs
+
+
+# ----------------------------------------------------------------------------
+# Fetch
+# ----------------------------------------------------------------------------
+def fetch_offers(cfg, token, today, fetch=http_json):
+    pairs = month_pairs_for_horizon(cfg, today)
+    offers = []
+    api_url = cfg.get("api_url", DEFAULT_CONFIG["api_url"])
+    for dm, rm in pairs:
+        for page in range(1, cfg["pages_per_query"] + 1):
+            q = {
+                "origin": cfg["origin"],
+                "departure_at": dm,
+                "return_at": rm,
+                "one_way": "false",
+                "unique": "false",
+                "direct": "true" if cfg["direct_only"] else "false",
+                "currency": cfg["currency"],
+                "sorting": "price",
+                "limit": 1000,
+                "page": page,
+            }
+            url = api_url + "?" + urllib.parse.urlencode(q)
+            resp = fetch(url, token)
+            if not resp or not resp.get("success", True):
+                print("warning: query %s/%s failed: %s" % (dm, rm, resp and resp.get("error")))
+                break
+            data = resp.get("data") or []
+            offers.extend(data)
+            print("  %s -> %s page %d: %d offers" % (dm, rm, page, len(data)))
+            if len(data) < 1000:
+                break
+            time.sleep(0.3)
     return offers
+
+
+def select_deep_scan_destinations(cfg, initial_offers, ref):
+    """Pick IATA destination codes for per-destination deep scanning."""
+    excl_dests = _norm_set(cfg.get("exclude_destinations"))
+    excl_countries = _norm_set(cfg.get("exclude_countries"))
+
+    # Reverse map city name (lowercase) -> IATA code for resolving names in config lists
+    name_to_code = {}
+    for code, entry in (ref or {}).items():
+        if entry and entry[0]:
+            name_to_code.setdefault(entry[0].strip().lower(), code.upper())
+
+    def resolve_token(raw):
+        t = str(raw).strip()
+        if not t:
+            return None
+        if len(t) == 3 and t.isalpha():
+            return t.upper()
+        return name_to_code.get(t.lower())
+
+    def is_excluded(code):
+        entry = (ref or {}).get(code) or [code, "", ""]
+        city = entry[0] if len(entry) > 0 else code
+        country = entry[1] if len(entry) > 1 else ""
+        cc = entry[2] if len(entry) > 2 else ""
+        if excl_dests and ({code.lower(), city.lower()} & excl_dests):
+            return True
+        if excl_countries and ({country.lower(), cc.lower()} & excl_countries):
+            return True
+        return False
+
+    # Always include explicit deep_scan_destinations and favorite_destinations first
+    chosen = []
+    chosen_set = set()
+    for raw in list(cfg.get("deep_scan_destinations") or []) + list(cfg.get("favorite_destinations") or []):
+        code = resolve_token(raw)
+        if code and code != cfg["origin"].upper() and not is_excluded(code) and code not in chosen_set:
+            chosen.append(code)
+            chosen_set.add(code)
+
+    # Auto-select cheapest discovered destinations up to deep_scan_max_price
+    min_price_by_dest = {}
+    for o in initial_offers:
+        dest = (o.get("destination") or "").upper().strip()
+        if not dest or dest in chosen_set or dest == cfg["origin"].upper() or is_excluded(dest):
+            continue
+        try:
+            p = float(o["price"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        prev = min_price_by_dest.get(dest)
+        if prev is None or p < prev:
+            min_price_by_dest[dest] = p
+
+    max_price = cfg.get("deep_scan_max_price")
+    max_dests = int(cfg.get("deep_scan_max_destinations", 35) or 0)
+    ranked = sorted(min_price_by_dest.items(), key=lambda kv: kv[1])
+    for dest, p in ranked:
+        if len(chosen) >= max_dests:
+            break
+        if max_price is not None and p > max_price:
+            break
+        chosen.append(dest)
+        chosen_set.add(dest)
+
+    return chosen
+
+
+def fetch_destination_offers(cfg, token, today, destinations, fetch=http_json):
+    """Query Travelpayouts per destination so each city returns all cached date combinations."""
+    if not destinations:
+        return []
+    pairs = month_pairs_for_horizon(cfg, today)
+    api_url = cfg.get("api_url", DEFAULT_CONFIG["api_url"])
+    tasks = [(dest, dm, rm) for dest in destinations for dm, rm in pairs]
+    delay = float(cfg.get("deep_scan_delay_sec", 0.15) or 0)
+    workers = int(cfg.get("deep_scan_workers", 4) or 1)
+    if fetch is not http_json:
+        workers = 1
+        delay = 0.0
+
+    print("Deep-scanning %d destinations across %d month pairs (%d queries)..." % (
+        len(destinations), len(pairs), len(tasks)
+    ))
+
+    def run_one(dest, dm, rm):
+        q = {
+            "origin": cfg["origin"],
+            "destination": dest,
+            "departure_at": dm,
+            "return_at": rm,
+            "one_way": "false",
+            "unique": "false",
+            "direct": "true" if cfg["direct_only"] else "false",
+            "currency": cfg["currency"],
+            "sorting": "price",
+            "limit": 1000,
+            "page": 1,
+        }
+        url = api_url + "?" + urllib.parse.urlencode(q)
+        resp = fetch(url, token)
+        if delay > 0:
+            time.sleep(delay)
+        if not resp or not resp.get("success", True):
+            return None, (dest, dm, rm, resp and resp.get("error"))
+        return resp.get("data") or [], None
+
+    extra = []
+    failures = 0
+    if workers <= 1:
+        for dest, dm, rm in tasks:
+            data, err = run_one(dest, dm, rm)
+            if err:
+                failures += 1
+            elif data:
+                extra.extend(data)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(run_one, dest, dm, rm) for dest, dm, rm in tasks]
+            for fut in as_completed(futs):
+                try:
+                    data, err = fut.result()
+                    if err:
+                        failures += 1
+                    elif data:
+                        extra.extend(data)
+                except Exception:
+                    failures += 1
+
+    print("  Deep scan returned %d offers (%d failed queries)" % (len(extra), failures))
+    return extra
 
 
 def parse_date(s):
@@ -1024,6 +1176,9 @@ h3{font-size:16px;margin:20px 0 8px}.c{color:var(--m);font-weight:400}
 .btn-outline{background:transparent;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:7px 12px;font:inherit;font-size:13px;cursor:pointer}
 .btn-outline:hover{background:var(--line)}
 .search-summary{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;font-size:13px;color:var(--m)}
+.live-check-bar{display:none;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;background:var(--card-bg);border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px}
+.live-check-bar.highlight{background:var(--fav-bg);border-color:var(--fav-bd)}
+.live-check-links{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .alert-box{background:var(--fav-bg);border:1px solid var(--fav-bd);border-radius:8px;padding:12px 14px;font-size:13px;margin-bottom:16px;display:none}
 .load-more-wrap{text-align:center;margin:12px 0 24px}
 .table-wrap{overflow-x:auto}
@@ -1195,6 +1350,8 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
   const sMeta = document.getElementById('s-meta');
   const sAlert = document.getElementById('s-alert');
   const sSummary = document.getElementById('s-summary');
+  const sLiveBar = document.getElementById('s-live-bar');
+  const sPanel = document.getElementById('panel-search');
   const sExportCsv = document.getElementById('s-export-csv');
   const sTbody = document.getElementById('s-tbody');
   const sLoadMoreWrap = document.getElementById('s-load-more-wrap');
@@ -1408,10 +1565,94 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
     }
   }
 
+  function addDaysIso(iso, days) {
+    const parts = iso.split('-').map(Number);
+    const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + days));
+    return d.toISOString().slice(0, 10);
+  }
+
+  function resolveLiveTarget(idx, rawDest) {
+    const first = rawDest.split(',')[0].trim();
+    if (!first) return { code: '', label: 'Anywhere' };
+    const m = first.match(/\(([A-Za-z0-9]{3})\)$/);
+    if (m) {
+      const code = m[1].toUpperCase();
+      const city = (idx && idx.cities && idx.cities[code]) ? idx.cities[code][0] : code;
+      return { code, label: city === code ? code : `${city} (${code})` };
+    }
+    if (/^[A-Za-z]{3}$/.test(first)) {
+      const code = first.toUpperCase();
+      const city = (idx && idx.cities && idx.cities[code]) ? idx.cities[code][0] : '';
+      return { code, label: city ? `${city} (${code})` : code };
+    }
+    const low = first.toLowerCase();
+    if (idx && idx.cities) {
+      for (const [code, pair] of Object.entries(idx.cities)) {
+        if ((pair[0] || '').toLowerCase() === low) {
+          return { code, label: `${pair[0]} (${code})` };
+        }
+      }
+      for (const [code, pair] of Object.entries(idx.cities)) {
+        if ((pair[0] || '').toLowerCase().includes(low)) {
+          return { code, label: `${pair[0]} (${code})` };
+        }
+      }
+    }
+    return { code: '', label: first };
+  }
+
+  function updateLiveCheckBar(idx, rawDest, depFrom, retBy, minN, resultCount) {
+    const origin = (idx && idx.origin) || (sPanel && sPanel.dataset.origin) || 'TLV';
+    const target = resolveLiveTarget(idx, rawDest);
+    const liveDep = depFrom || (idx && idx.start_date) || sDepFrom.min || new Date().toISOString().slice(0, 10);
+    const stayN = Math.max(1, Number.isFinite(minN) ? minN : 3);
+    const liveRet = (retBy && retBy > liveDep) ? retBy : addDaysIso(liveDep, stayN);
+    const yymmdd = s => s.slice(2, 4) + s.slice(5, 7) + s.slice(8, 10);
+    const ddmm = s => s.slice(8, 10) + s.slice(5, 7);
+
+    const links = [];
+    const gDest = target.code || (target.label === 'Anywhere' ? '' : target.label);
+    const gUrl = gDest
+      ? 'https://www.google.com/travel/flights?q=' +
+        encodeURIComponent(`Flights from ${origin} to ${gDest} from ${liveDep} to ${liveRet}`)
+      : 'https://www.google.com/travel/flights/explore?q=' +
+        encodeURIComponent(`Flights from ${origin} from ${liveDep} to ${liveRet}`);
+    links.push(`<a href="${escHtml(gUrl)}" target=_blank rel=noopener class=btn>Google Flights</a>`);
+
+    const skyDest = target.code ? target.code.toLowerCase() : (target.label === 'Anywhere' ? 'anywhere' : '');
+    if (skyDest) {
+      const skyUrl = `https://www.skyscanner.com/transport/flights/${origin.toLowerCase()}/${skyDest}/${yymmdd(liveDep)}/${yymmdd(liveRet)}/`;
+      links.push(`<a href="${escHtml(skyUrl)}" target=_blank rel=noopener class=btn-sec>Skyscanner</a>`);
+    }
+    if (target.code) {
+      const wizzUrl = `https://wizzair.com/en-gb/booking/select-flight/${origin}/${target.code}/${liveDep}/${liveRet}/1/0/0`;
+      links.push(`<a href="${escHtml(wizzUrl)}" target=_blank rel=noopener class=btn-sec>Wizz Air</a>`);
+      const aviaUrl = `https://www.aviasales.com/search/${origin}${ddmm(liveDep)}${target.code}${ddmm(liveRet)}1`;
+      links.push(`<a href="${escHtml(aviaUrl)}" target=_blank rel=noopener class=btn-sec>Aviasales</a>`);
+    }
+
+    const prefix = resultCount === 0
+      ? 'No cached hits (Aviasales only stores recent user searches). Check live prices for '
+      : 'Want real-time prices? Check live for ';
+    sLiveBar.innerHTML =
+      `<span>${prefix}<b>${escHtml(origin)} &rarr; ${escHtml(target.label)}</b> (${escHtml(liveDep)} &rarr; ${escHtml(liveRet)}):</span>` +
+      `<div class="live-check-links">${links.join('')}</div>`;
+    sLiveBar.classList.toggle('highlight', resultCount === 0);
+    sLiveBar.style.display = 'flex';
+  }
+
   function runCustomSearch() {
     ensureOffersLoaded().then(idx => {
-      if (!idx) return;
-      const rawDest = sDest.value.trim().toLowerCase();
+      const rawDestInput = sDest.value.trim();
+      const depFrom = sDepFrom.value;
+      const depTo = sDepTo.value;
+      const retBy = sRetBy.value;
+      const minN = sMinN.value !== '' ? parseInt(sMinN.value, 10) : 1;
+      if (!idx) {
+        updateLiveCheckBar(null, rawDestInput, depFrom, retBy, minN, 0);
+        return;
+      }
+      const rawDest = rawDestInput.toLowerCase();
       // Support comma-separated locations and strip parenthesized IATA helper e.g. "Budapest (BUD)"
       const destTerms = rawDest
         ? rawDest.split(',').map(t => t.trim()).filter(Boolean).map(t => {
@@ -1419,10 +1660,6 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
             return m ? m[1] : t;
           })
         : [];
-      const depFrom = sDepFrom.value;
-      const depTo = sDepTo.value;
-      const retBy = sRetBy.value;
-      const minN = sMinN.value !== '' ? parseInt(sMinN.value, 10) : 1;
       const maxN = sMaxN.value !== '' ? parseInt(sMaxN.value, 10) : 99;
       const maxP = sMaxPrice.value !== '' ? parseFloat(sMaxPrice.value) : null;
       const maxStops = sStops.value !== '' ? parseInt(sStops.value, 10) : null;
@@ -1477,6 +1714,7 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
       visibleCount = PAGE_SIZE;
       const uniqueCities = new Set(res.map(r => r[1])).size;
       sSummary.innerHTML = `Found <b>${res.length.toLocaleString()}</b> matching trip${res.length === 1 ? '' : 's'} across <b>${uniqueCities}</b> destination${uniqueCities === 1 ? '' : 's'}.`;
+      updateLiveCheckBar(idx, rawDestInput, depFrom, retBy, minN, res.length);
       updateSearchTable();
     });
   }
@@ -1507,6 +1745,7 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
     wdPills.forEach(p => p.classList.remove('on'));
     lastResults = [];
     sSummary.textContent = 'Set your criteria and press Search Flights.';
+    sLiveBar.style.display = 'none';
     sExportCsv.style.display = 'none';
     sLoadMoreWrap.style.display = 'none';
     sTbody.innerHTML = '<tr><td colspan="5" class="m">Enter a destination or date range above and press <b>Search Flights</b>.</td></tr>';
@@ -1593,7 +1832,7 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
   </div>
 </div>
 
-<div id="panel-search" class="tab-panel">
+<div id="panel-search" class="tab-panel" data-origin="{origin}">
   <div class="search-card">
     <div id="s-meta" class="search-meta">Open this tab to search all indexed dates and destinations from the last scan.</div>
     <div id="s-alert" class="alert-box"></div>
@@ -1680,6 +1919,7 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
     <span id="s-summary">Set your criteria and press <b>Search Flights</b>.</span>
     <button id="s-export-csv" type="button" class="btn-outline" style="display:none">&#11015; Export Results CSV</button>
   </div>
+  <div id="s-live-bar" class="live-check-bar"></div>
   <div class="table-wrap">
     <table>
       <thead><tr><th>Price</th><th>Destination</th><th>Dates</th><th>Airline</th><th>Links</th></tr></thead>
@@ -1737,6 +1977,10 @@ def main(fetch=http_json, today=None):
     offers = fetch_offers(cfg, token, today, fetch)
     ref = load_reference(cfg) if fetch is http_json else {}
     airlines = load_airlines(cfg) if fetch is http_json else dict(DEFAULT_AIRLINE_NAMES)
+
+    if cfg.get("deep_scan_enabled", True):
+        deep_dests = select_deep_scan_destinations(cfg, offers, ref)
+        offers.extend(fetch_destination_offers(cfg, token, today, deep_dests, fetch))
 
     # 1. Weekend deals (Upper Section)
     deals = build_deals(cfg, offers, today, ref, airlines=airlines, weekend_only=True)

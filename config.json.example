@@ -30,5 +30,11 @@
   "show_per_segment": 50,
   "best_per_destination": true,
   "track_price_history": true,
-  "pages_per_query": 3
+  "pages_per_query": 3,
+  "deep_scan_enabled": true,
+  "deep_scan_max_destinations": 35,
+  "deep_scan_max_price": 300,
+  "deep_scan_destinations": [],
+  "deep_scan_workers": 4,
+  "deep_scan_delay_sec": 0.15
 }
